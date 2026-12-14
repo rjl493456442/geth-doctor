@@ -2,6 +2,7 @@ package archive
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,6 +47,7 @@ func TestReplayTransitions(t *testing.T) {
 	root := types.EmptyRootHash
 	var states []StateHistory
 	var nodes []TrieHistory
+	var storageRoots []common.Hash
 	var priorSlim, priorSlot []byte
 	for i, value := range [][]byte{{1}, {2}, nil} {
 		accounts, err := trie.New(trie.StateTrieID(root), view)
@@ -61,6 +63,7 @@ func TestReplayTransitions(t *testing.T) {
 		}
 		history := TrieHistory{Nodes: make(map[common.Hash]map[string][]byte)}
 		account.Root = fixtureCommit(t, base, history, storage)
+		storageRoots = append(storageRoots, account.Root)
 		if i == 1 {
 			// The storage root is a short MPT node with only its value field
 			// changed. Exercise decoding against the authenticated post blob.
@@ -121,6 +124,28 @@ func TestReplayTransitions(t *testing.T) {
 				t.Fatalf("expected wrong trie payload, got %v", err)
 			}
 			accountNodes[""] = payload
+
+			storageNodes := history.Nodes[owner]
+			storagePayload := storageNodes[""]
+			delete(storageNodes, "")
+			var missing *missingTrieHistoryRecord
+			err := ReplayTransition(base, scratch, scratch.NewBatch(), state, history)
+			if !errors.As(err, &missing) || missing.owner != owner || missing.path != "" {
+				t.Fatalf("expected missing storage root for %s, got %v", owner, err)
+			}
+			for _, field := range []string{
+				"stored_owners=2 stored_owner_paths=0 stored_account_root=true",
+				"account=" + address.Hex(),
+				"changed_slots=1",
+				"parent_storage_root=" + storageRoots[i-1].Hex(),
+				"post_storage_root=" + storageRoots[i].Hex(),
+			} {
+				if !strings.Contains(err.Error(), field) {
+					t.Fatalf("missing diagnostic %q in %v", field, err)
+				}
+			}
+			storageNodes[""] = storagePayload
+
 			prior := state.Storage[address][slot]
 			state.Storage[address][slot] = []byte{3}
 			if err := ReplayTransition(base, scratch, scratch.NewBatch(), state, history); err == nil || !strings.Contains(err.Error(), "historical storage root mismatch") {

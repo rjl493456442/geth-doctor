@@ -93,6 +93,9 @@ func (source *Source) Check(ctx context.Context, scratch ethdb.KeyValueStore, mo
 		if err := saveCursor(scratch, mem); err != nil {
 			return mem.Result, err
 		}
+		if err := scratch.SyncKeyValue(); err != nil {
+			return mem.Result, fmt.Errorf("sync authenticated anchor checkpoint: %w", err)
+		}
 	}
 	progress("checking history")
 	if mode == "scan" {
@@ -445,6 +448,19 @@ func (source *Source) replayStep(ctx context.Context, stateReader, trieReader et
 	batch := scratch.NewBatch()
 	defer batch.Close()
 	if err := ReplayTransition(source.base, scratch, batch, state, nodes); err != nil {
+		var missing *missingTrieHistoryRecord
+		if errors.As(err, &missing) {
+			// Re-read this exact freezer row on failure. This distinguishes a
+			// missing record from a problem serving a buffered history window.
+			direct, directErr := ReadTrieHistory(source.trie, id)
+			if directErr != nil {
+				return fmt.Errorf("block %d: %w", state.Meta.Block, errors.Join(err, fmt.Errorf("direct freezer read: %w", directErr)))
+			}
+			if _, exists := direct.Nodes[missing.owner][missing.path]; exists {
+				return fmt.Errorf("block %d: direct freezer read contains the record missing from the buffered read: %w", state.Meta.Block, err)
+			}
+			return fmt.Errorf("block %d: direct freezer read also lacks the record: %w", state.Meta.Block, err)
+		}
 		return fmt.Errorf("block %d: %w", state.Meta.Block, err)
 	}
 	if state.Meta.Block <= mem.Result.To {

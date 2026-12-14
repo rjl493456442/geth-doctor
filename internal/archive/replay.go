@@ -314,7 +314,7 @@ func ReplayTransition(base ethdb.KeyValueStore, scratch ethdb.KeyValueStore, bat
 				continue
 			}
 			if _, exists := nodes.Nodes[owner][path]; !exists {
-				return fmt.Errorf("missing trie history record owner=%s path=%x", owner, path)
+				return newMissingTrieHistoryRecord(view, state, nodes, owner, path)
 			}
 		}
 	}
@@ -349,6 +349,67 @@ func ReplayTransition(base ethdb.KeyValueStore, scratch ethdb.KeyValueStore, bat
 		}
 	}
 	return nil
+}
+
+type missingTrieHistoryRecord struct {
+	owner   common.Hash
+	path    string
+	details string
+}
+
+func (err *missingTrieHistoryRecord) Error() string {
+	return fmt.Sprintf("missing trie history record owner=%s path=%q %s", err.owner, fmt.Sprintf("%x", err.path), err.details)
+}
+
+func newMissingTrieHistoryRecord(view pathView, state StateHistory, nodes TrieHistory, owner common.Hash, path string) *missingTrieHistoryRecord {
+	_, accountRootStored := nodes.Nodes[common.Hash{}][""]
+	details := fmt.Sprintf("stored_owners=%d stored_owner_paths=%d stored_account_root=%t",
+		len(nodes.Nodes), len(nodes.Nodes[owner]), accountRootStored)
+	result := &missingTrieHistoryRecord{owner: owner, path: path, details: details}
+	if owner == (common.Hash{}) {
+		return result
+	}
+	for addr, encoded := range state.Accounts {
+		if crypto.Keccak256Hash(addr[:]) != owner {
+			continue
+		}
+		result.details += fmt.Sprintf(" account=%s changed_slots=%d", addr, len(state.Storage[addr]))
+		parentStorage, postStorage, err := storageRootsAtTransition(view, state.Meta.Root, owner, encoded)
+		if err != nil {
+			result.details += fmt.Sprintf(" storage_root_diagnostic=%q", err)
+		} else {
+			result.details += fmt.Sprintf(" parent_storage_root=%s post_storage_root=%s", parentStorage, postStorage)
+		}
+		break
+	}
+	return result
+}
+
+func storageRootsAtTransition(view pathView, root, owner common.Hash, priorAccount []byte) (common.Hash, common.Hash, error) {
+	parentStorage, postStorage := types.EmptyRootHash, types.EmptyRootHash
+	if len(priorAccount) > 0 {
+		account, err := types.FullAccount(priorAccount)
+		if err != nil {
+			return common.Hash{}, common.Hash{}, err
+		}
+		parentStorage = account.Root
+	}
+	accounts, err := trie.New(trie.StateTrieID(root), view)
+	if err != nil {
+		return common.Hash{}, common.Hash{}, err
+	}
+	postAccount, err := accounts.Get(owner[:])
+	if err != nil {
+		return common.Hash{}, common.Hash{}, err
+	}
+	if len(postAccount) > 0 {
+		var account types.StateAccount
+		if err := rlp.DecodeBytes(postAccount, &account); err != nil {
+			return common.Hash{}, common.Hash{}, err
+		}
+		postStorage = account.Root
+	}
+	return parentStorage, postStorage, nil
 }
 
 func stageHistoricalNode(base ethdb.KeyValueReader, batch ethdb.Batch, owner common.Hash, path, blob []byte) error {
